@@ -41,6 +41,12 @@ func TestCheck(t *testing.T) {
 			{Row: 0, Col: 70, Content: "x"}}, nil, false},
 		{"input without end", go5250.Screen{{Row: 0, Col: 60,
 			Write: true}}, nil, true},
+		// A Bypass field is an input field too, Write or not: its length
+		// counts, not its content, and the terminal ends it.
+		{"bypass fits", go5250.Screen{{Row: 0, Col: 60, Bypass: true,
+			Length: 17, Content: Long(17)}}, nil, false},
+		{"bypass end attribute in 79", go5250.Screen{{Row: 0, Col: 60,
+			Bypass: true, Length: 18}}, nil, true},
 		{"overlap", go5250.Screen{{Row: 0, Col: 0, Content: "abcdef"},
 			{Row: 0, Col: 3, Content: "x"}}, nil, true},
 		{"colour fits", go5250.Screen{{Row: 0, Col: 0, Color: go5250.Red,

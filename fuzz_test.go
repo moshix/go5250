@@ -39,14 +39,22 @@ func FuzzParseResponse(f *testing.F) {
 	f.Add(FlagHLP, OpNoOp, []byte{0x00, 0x05})
 	f.Add(byte(0), OpNoOp, []byte{1, 1, 0xf6})
 	f.Add(byte(0), OpPutGet, []byte{0, 0, 0x11, 0x11, 0x11})
+	// The same fields with a bypass field in between, whose value must
+	// never come back.
+	bypassLay := testLayout(f, append(append(Screen{}, respScreen...),
+		Field{Row: 3, Col: 0, Bypass: true, Name: "prot", Length: 5}))
 	f.Fuzz(func(t *testing.T, flags, op byte, data []byte) {
-		resp, ok, err := parseResponse(Record{Flags: flags, Opcode: op,
-			Data: data}, lay, defaultCodepage)
+		rec := Record{Flags: flags, Opcode: op, Data: data}
+		resp, ok, err := parseResponse(rec, lay, defaultCodepage)
 		if !ok && err != nil {
 			t.Fatal("error without an answer")
 		}
 		if resp.Row < 0 || resp.Col < 0 {
 			t.Fatalf("negative cursor %+v", resp)
+		}
+		resp, _, _ = parseResponse(rec, bypassLay, defaultCodepage)
+		if _, has := resp.Values["prot"]; has {
+			t.Fatalf("bypass field returned: %+v", resp.Values)
 		}
 	})
 }
@@ -170,6 +178,7 @@ func fieldsFromBytes(b []byte) Screen {
 			Name:          string(rune('a' + i/6%26)),
 			Content:       strings.Repeat("Xy-9日", int(g[4]%40)),
 			DBCS:          DBCSType(g[3] >> 5 % 5),
+			Bypass:        g[4]&0x80 != 0,
 		}
 		s = append(s, f)
 	}
@@ -178,15 +187,23 @@ func fieldsFromBytes(b []byte) Screen {
 
 // FuzzBuildScreen builds screens from random fields. Building must never
 // panic, and every stream it accepts must be accepted by the fake display
-// without a negative response.
+// without a negative response. Bypass fields must arrive without their
+// MDT, and the cursor must end up where the screen (or MoveCursor) puts
+// it.
 func FuzzBuildScreen(f *testing.F) {
-	f.Add([]byte{0, 0, 0, 0, 5, 0, 0, 6, 1, 10, 3, 1}, false, false, false)
-	f.Add([]byte{23, 70, 1, 0, 0, 0, 1, 0, 2, 0, 20, 3}, true, false, true)
-	f.Add([]byte{26, 120, 9, 4, 2, 2, 0, 100, 1, 0, 0, 0}, false, true,
+	f.Add([]byte{0, 0, 0, 0, 5, 0, 0, 6, 1, 10, 3, 1}, false, false, false,
 		false)
+	f.Add([]byte{23, 70, 1, 0, 0, 0, 1, 0, 2, 0, 20, 3}, true, false, true,
+		false)
+	f.Add([]byte{26, 120, 9, 4, 2, 2, 0, 100, 1, 0, 0, 0}, false, true,
+		false, false)
 	f.Add([]byte{0, 0, 1, 0x40, 9, 0, 3, 0, 1, 0x60, 9, 0}, false, false,
-		true)
-	f.Fuzz(func(t *testing.T, b []byte, noClear, wide, dbcs bool) {
+		true, false)
+	f.Add([]byte{3, 5, 0, 6, 0x83, 2, 3, 20, 1, 4, 0x02, 0}, true, false,
+		false, true)
+	f.Add([]byte{1, 1, 1, 0, 0x85, 3, 9, 9, 0, 0, 1, 0}, false, false,
+		false, true)
+	f.Fuzz(func(t *testing.T, b []byte, noClear, wide, dbcs, move bool) {
 		cp := defaultCodepage
 		if dbcs && Codepage930() != nil {
 			cp = Codepage930()
@@ -196,7 +213,9 @@ func FuzzBuildScreen(f *testing.F) {
 			dev = &deviceInfo{rows: 27, cols: 132}
 		}
 		opts := ScreenOpts{NoClear: noClear, NoResponse: true,
-			AltScreen: dev, CursorRow: int(len(b) % 30), Codepage: cp}
+			AltScreen: dev, CursorRow: int(len(b) % 30),
+			CursorCol: int(len(b) * 7 % 140), MoveCursor: move,
+			Codepage: cp}
 		if len(b) > 0 {
 			opts.NoDataKeys = []AID{AID(0x31 + b[0]%12)}
 		}
@@ -221,6 +240,22 @@ func FuzzBuildScreen(f *testing.F) {
 		}
 		if n := term.Negatives(); len(n) > 0 {
 			t.Fatalf("terminal rejected the stream: %x\n% x", n, data)
+		}
+		for _, fi := range term.Fields() {
+			if fi.FFW1&FFW1Bypass != 0 && (fi.MDT || fi.FFW1&FFW1MDT != 0) {
+				t.Fatalf("bypass field with MDT: %+v\n% x", fi, data)
+			}
+		}
+		// A full screen always places the cursor, a NoClear one only
+		// with MoveCursor (a fresh fake starts with a locked keyboard, so
+		// the unlock moves it in any case).
+		if !noClear || move {
+			rows, cols := screenDims(dev)
+			wr, wc := cursorPos(opts, rows, cols)
+			if r, c := term.Cursor(); r != wr || c != wc {
+				t.Fatalf("cursor %d,%d, want %d,%d\n% x", r, c, wr, wc,
+					data)
+			}
 		}
 	})
 }

@@ -15,6 +15,7 @@ package fake5250
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -59,8 +60,14 @@ var (
 	ErrNotInField = errors.New("fake5250: cursor not in an input field")
 	ErrFieldFull  = errors.New("fake5250: text does not fit in the field")
 	// ErrOperator means the key was refused with an operator error
-	// (0007 mandatory enter, 0014 mandatory fill); see ErrorCode.
+	// (0005 protected field, 0007 mandatory enter, 0014 mandatory fill);
+	// see ErrorCode.
 	ErrOperator = errors.New("fake5250: operator error")
+	// ErrProtected is returned for keying into a bypass field: the
+	// terminal is then in operator error 0005 (GA21-9247, "cursor in a
+	// protected field"), as tn5250 does. It wraps ErrOperator.
+	ErrProtected = fmt.Errorf("%w 0005: cursor in a bypass field",
+		ErrOperator)
 )
 
 const (
@@ -1012,7 +1019,8 @@ func (t *Terminal) SetCursor(row, col int) {
 	t.notify()
 }
 
-// Type types text at the cursor, which must be in an input field. The
+// Type types text at the cursor, which must be in an input field that is
+// not a bypass field (that is operator error 0005, ErrProtected). The
 // text must fit before the end of the field. In a signed numeric field
 // the digits are right adjusted and a leading '-' goes into the sign
 // cell. The field's MDT is set.
@@ -1026,6 +1034,9 @@ func (t *Terminal) Type(text string) error {
 	f := t.fieldAt(t.cursor)
 	if f == nil {
 		return ErrNotInField
+	}
+	if f.bypass() {
+		return t.protected()
 	}
 	if f.ffw2&0x20 != 0 {
 		text = strings.ToUpper(text)
@@ -1059,6 +1070,15 @@ func (t *Terminal) Type(text string) error {
 	return nil
 }
 
+// protected refuses a data key in a bypass field: the manual makes that
+// operator error 0005 and leaves the field unchanged. Must be called with
+// mu held.
+func (t *Terminal) protected() error {
+	t.errState = true
+	t.errorCode = 5
+	return ErrProtected
+}
+
 // TypeAt moves the cursor and types.
 func (t *Terminal) TypeAt(row, col int, text string) error {
 	t.SetCursor(row, col)
@@ -1066,7 +1086,7 @@ func (t *Terminal) TypeAt(row, col int, text string) error {
 }
 
 // EraseEOF nulls the input field from the cursor to its end (Erase EOF
-// key) and sets its MDT.
+// key) and sets its MDT. In a bypass field it is operator error 0005.
 func (t *Terminal) EraseEOF() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1078,10 +1098,48 @@ func (t *Terminal) EraseEOF() error {
 	if f == nil {
 		return ErrNotInField
 	}
+	if f.bypass() {
+		return t.protected()
+	}
 	clear(t.buf[t.cursor : f.end()+1])
 	f.mdt = true
 	f.entered = true
 	t.masterMDT = true
+	return nil
+}
+
+// FieldAdvance presses Field Advance (Tab): the cursor goes to the first
+// position of the next field that is not a bypass field, wrapping around
+// to the first one. Without such fields it goes to the IC address, or row
+// 1 column 1 (GA21-9247, Field Advance key).
+func (t *Terminal) FieldAdvance() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	defer t.notify()
+	if t.kbLocked || t.errState {
+		return ErrLocked
+	}
+	var first *field
+	for _, f := range t.fields {
+		if f.bypass() {
+			continue
+		}
+		if first == nil {
+			first = f
+		}
+		if f.start > t.cursor {
+			t.cursor = f.start
+			return nil
+		}
+	}
+	switch {
+	case first != nil:
+		t.cursor = first.start
+	case t.icSet:
+		t.cursor = t.icAddr
+	default:
+		t.cursor = 0
+	}
 	return nil
 }
 

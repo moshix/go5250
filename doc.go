@@ -33,7 +33,8 @@
 //     Codepage924 are not provided.
 //   - Fields gain 5250 options: Length, Mandatory, MandatoryFill,
 //     RightAdjust, ZeroFill, Uppercase, FieldExit, AutoEnter, Dup, Signed,
-//     DigitsOnly and DBCS.
+//     DigitsOnly, DBCS and Bypass (a protected input field, never in
+//     Response.Values).
 //   - With a DBCS code page, Write fields get an ideographic field control
 //     word by default (DBCSOpen for alphanumeric fields), so the operator
 //     can type double-byte text; set Field.DBCS to choose another type or
@@ -43,4 +44,17 @@
 //     error instead of sending them.
 //   - The library keeps a little state per connection; call Forget when a
 //     connection ends unless RunTransactions manages it.
+//
+// # Updating a screen while a read is pending
+//
+// One goroutine can wait in ShowScreenOpts while others send
+// ScreenOpts{NoClear: true, NoResponse: true} updates: those change the
+// screen cells and leave the keyboard, the cursor, typed input and the
+// pending read alone. With MoveCursor set, such an update also moves the
+// cursor to CursorRow/CursorCol and still keeps the typed input and the
+// read. A lock shared by all writers keeps an update from overtaking a
+// full screen built from older data: the caller locks it, builds the
+// screen and passes it as ScreenOpts.SendLock, and ShowScreenOpts unlocks
+// it exactly once, as soon as the screen is sent (or when it fails
+// before), never while waiting. example3 shows the pattern.
 package go5250

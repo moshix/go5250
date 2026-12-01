@@ -250,27 +250,18 @@ func chatScreen(cp go5250.Codepage, msgs []message, nicks []string,
 // show paints the full chat screen and waits for a key.
 //
 // paintMu is held from taking the snapshot of the room until the screen
-// has been written, and released by PostSendCallback right after the send,
-// before ShowScreenOpts starts waiting. Without that a repaint could slip
-// in between: built from a newer log, sent first, and then wiped by this
+// has been written, and released right after the send, before
+// ShowScreenOpts starts waiting. Without that a repaint could slip in
+// between: built from a newer log, sent first, and then wiped by this
 // older full screen. Holding the lock while waiting for the operator would
 // block every repaint, so it must be released exactly at that point.
 func (c *chatter) show(status string) (go5250.Response, error) {
 	c.paintMu.Lock()
-	var once sync.Once
 	// The write deadline keeps a terminal that stopped reading from
-	// holding paintMu forever. It is cleared together with the unlock,
-	// while still holding the lock, so it can never clear a deadline the
-	// repainter has set in the meantime.
+	// holding paintMu forever. showLock clears it together with the
+	// unlock, while still holding the lock, so it can never clear a
+	// deadline the repainter has set in the meantime.
 	c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-	release := func() {
-		once.Do(func() {
-			c.conn.SetWriteDeadline(time.Time{})
-			c.paintMu.Unlock()
-		})
-	}
-	// If ShowScreenOpts fails before sending, the callback never runs.
-	defer release()
 
 	msgs, nicks := c.room.view(msgRows)
 	return go5250.ShowScreenOpts(chatScreen(c.cp, msgs, nicks, c.me.Nick),
@@ -278,11 +269,24 @@ func (c *chatter) show(status string) (go5250.Response, error) {
 		go5250.ScreenOpts{
 			CursorRow: inputRow, CursorCol: inputCol + 1,
 			Codepage: c.cp,
-			PostSendCallback: func(any) error {
-				release()
-				return nil
-			},
+			// ShowScreenOpts calls SendLock.Unlock exactly once: right
+			// after the screen is written, or before returning an error
+			// if it never gets that far. That replaces the
+			// PostSendCallback, sync.Once and defer that releasing
+			// paintMu took before SendLock existed.
+			SendLock: showLock{c},
 		})
+}
+
+// showLock is the SendLock of a full screen paint: paintMu, with the
+// write deadline cleared just before it is released.
+type showLock struct{ c *chatter }
+
+func (l showLock) Lock() { l.c.paintMu.Lock() }
+
+func (l showLock) Unlock() {
+	l.c.conn.SetWriteDeadline(time.Time{})
+	l.c.paintMu.Unlock()
 }
 
 // repaint rewrites the message area in place. It reports false once the

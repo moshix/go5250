@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+Suggested version: 0.3.0 (new API, nothing removed or changed). `Version`
+still says 0.2.0 until the release is tagged.
+
+- `Field.Bypass`: a protected input field. It is sent as an SF with the
+  bypass bit and without the MDT bit in its field format word, so the
+  operator can't key into it (operator error 0005), Field Advance skips
+  it and it is never in `Response.Values`. Write is implied; it takes
+  `Length`, `Content`, the values map and the usual colour and
+  highlighting. `Mandatory` or `MandatoryFill` on a bypass field is an
+  error.
+- `ScreenOpts.MoveCursor`: a `NoClear` update can place the cursor at
+  `CursorRow`/`CursorCol` while a read is pending. It is sent as a Write
+  To Display with CC1 0x20 (lock only), an Insert Cursor order and CC2
+  0x08 (unlock). Typed input, MDTs and the pending Read MDT Fields are
+  kept.
+- `ScreenOpts.SendLock`: a `sync.Locker` the caller holds when calling
+  `ShowScreenOpts`, unlocked exactly once on every path: right after the
+  screen is written and before waiting for the response, or before
+  returning a build or write error. `HandleScreenOpts` locks it again
+  before each redraw. `PostSendCallback` still works as before.
+- example3 releases its paint lock with `SendLock` instead of a
+  `PostSendCallback`.
+- The internal fake terminal refuses data keys in bypass fields with
+  error 0005 (`ErrProtected`) and has a `FieldAdvance` key.
+
 ## 0.2.0
 
 - Added the `Version` constant and this changelog. The library code is

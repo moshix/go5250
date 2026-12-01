@@ -18,9 +18,9 @@ type Response struct {
 	Row int
 	Col int
 
-	// Values holds the Write fields' contents by field name. It is nil for
-	// keys that don't send field data (Clear, Help, Print, Record
-	// Backspace and the synthetic AIDs).
+	// Values holds the Write fields' contents by field name; Bypass
+	// fields are never in it. It is nil for keys that don't send field
+	// data (Clear, Help, Print, Record Backspace and the synthetic AIDs).
 	Values map[string]string
 
 	// ErrorCode is the operator error code the terminal was showing when
@@ -308,7 +308,8 @@ func errorCode(b []byte) int {
 //     cell), no addresses.
 //
 // The first byte tells them apart, since field data never contains 0x11.
-// Data for addresses that aren't in the layout is ignored.
+// Data for addresses that aren't in the layout is ignored, and so is the
+// data of Bypass fields.
 func parseFields(d []byte, lay *layout, cp Codepage) map[string]string {
 	values := make(map[string]string)
 	if lay == nil || len(d) == 0 {
@@ -337,6 +338,9 @@ func parseFields(d []byte, lay *layout, cp Codepage) map[string]string {
 			continue
 		}
 		f := lay.inputs[idx]
+		if f.bypass {
+			continue // protected; its MDT is off, but don't trust that
+		}
 		values[f.name] = decodeValue(data, f, cp)
 	}
 	return values
@@ -379,7 +383,11 @@ func parseInputFields(d []byte, lay *layout, cp Codepage) map[string]string {
 			// sign-carrying one: data[0..n-3], then data[n-1].
 			raw = append(append([]byte(nil), raw[:n-2]...), raw[n-1])
 		}
-		values[f.name] = decodeValue(raw, f, cp)
+		// A bypass field's data has been consumed above, which keeps the
+		// fields after it in step, but it is not a value.
+		if !f.bypass {
+			values[f.name] = decodeValue(raw, f, cp)
+		}
 	}
 	return values
 }

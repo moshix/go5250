@@ -80,7 +80,7 @@ func Check(t testing.TB, name string, screen go5250.Screen,
 			continue
 		}
 
-		if f.Write && !f.AttributeOnly && !f.PositionOnly {
+		if (f.Write || f.Bypass) && !f.AttributeOnly && !f.PositionOnly {
 			length := f.Length
 			if length == 0 {
 				if next < 0 {

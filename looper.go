@@ -88,8 +88,8 @@ func HandleScreenAlt(screen Screen, rules Rules, values map[string]string,
 // screen size (AltScreen), the code page, the cursor position, the
 // NoDataKeys and a PostSendCallback, which is called with CallbackData
 // every time the screen is drawn, including each redraw after a failed
-// validation. NoClear and NoResponse are ignored: every round is a full
-// screen that waits for a key.
+// validation. NoClear and NoResponse (and with them MoveCursor) are
+// ignored: every round is a full screen that waits for a key.
 //
 // Exit keys return the field values like any other key, as in go3270.
 // Keys in opts.NoDataKeys return without field data (empty Values); a
@@ -102,6 +102,12 @@ func HandleScreenAlt(screen Screen, rules Rules, values map[string]string,
 // the screen has been drawn, pass a closure that captures your own
 // variables (CallbackData can stay nil). The callback runs after the
 // screen is sent and before the key is read.
+//
+// opts.SendLock works across the rounds: the caller holds it when calling
+// HandleScreenOpts, the first draw releases it, and every redraw takes it
+// again with Lock and releases it once sent. So each screen is sent with
+// the lock held, the lock is never held while waiting for a key, and it is
+// not held when HandleScreenOpts returns, whatever it returns.
 //
 // Compared with go3270, rules are checked in screen order rather than in
 // random map order, MustChange compares against the value the screen was
@@ -144,9 +150,9 @@ func HandleScreenOpts(screen Screen, rules Rules, values map[string]string,
 	for i := range screen {
 		if f := &screen[i]; f.Name == errorField {
 			errCol = f.Col
-			errEnd = !f.Write && !f.PositionOnly && !f.AttributeOnly &&
-				fieldAttribute(f.Color, f.Highlighting, f.Intense,
-					f.Hidden) != 0x20
+			errEnd = !f.Write && !f.Bypass && !f.PositionOnly &&
+				!f.AttributeOnly && fieldAttribute(f.Color,
+				f.Highlighting, f.Intense, f.Hidden) != 0x20
 			break
 		}
 	}
@@ -157,6 +163,7 @@ func HandleScreenOpts(screen Screen, rules Rules, values map[string]string,
 		myValues[k] = v
 	}
 
+	drawn := false // the first draw happened, SendLock was released
 mainloop:
 	for {
 		for _, name := range order {
@@ -165,6 +172,12 @@ mainloop:
 			}
 		}
 
+		// The caller holds SendLock for the first draw. A redraw takes it
+		// again; ShowScreenOpts releases it after every send.
+		if drawn && opts.SendLock != nil {
+			opts.SendLock.Lock()
+		}
+		drawn = true
 		resp, err := ShowScreenOpts(screen, myValues, conn, opts)
 		if err != nil {
 			return resp, err

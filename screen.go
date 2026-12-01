@@ -7,6 +7,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Field is a field on the 5250 screen. The go3270 fields keep their
@@ -131,6 +132,46 @@ type Field struct {
 	// DBCS page, an explicit type on a numeric field (NumericOnly,
 	// DigitsOnly, Signed) is an error.
 	DBCS DBCSType
+
+	// Bypass makes a protected input field. The field goes into the
+	// terminal's format table like a Write field, but its field format
+	// word has the bypass bit set and the MDT bit clear (GA21-9247, field
+	// format word byte 1 bits 2 and 4). The terminal accepts no data in
+	// it: a data key there is operator error 0005. Field Advance and
+	// Field Backspace skip it, and so does the default cursor position
+	// (the first non-bypass field) when there is no IC position. Only
+	// the cursor movement keys, or a CursorRow/CursorCol pointing into
+	// it, put the cursor there, and typing is still refused. Its MDT
+	// stays off, so Read MDT Fields doesn't send it. It never appears in
+	// Response.Values, even when a terminal sends it anyway (Read Input
+	// Fields and Read Immediate send every input field).
+	//
+	// Bypass implies Write: the field is the same with or without Write.
+	// PositionOnly and AttributeOnly turn it off, as they turn off Write.
+	// Length, Content and the values map work as for a Write field. The
+	// field needs no Name, but a named one can get its text from the
+	// values map. Color, Highlighting, Intense and Hidden pick the
+	// attribute exactly as for a Write field, so an Underscore bypass
+	// field looks like an input line that can't be typed into, and a
+	// Hidden one keeps its content invisible. The terminal ends the
+	// field with a normal attribute, as for any input field. Mandatory
+	// and MandatoryFill could never be satisfied and are an error. The
+	// other entry options (Uppercase, AutoEnter, RightAdjust, ...) are
+	// sent but have no effect.
+	//
+	// Because it is a format table entry, a later NoClear screen can
+	// redefine it at the same position as an ordinary Write field, or
+	// turn a Write field into a bypass field (see ScreenOpts.NoClear).
+	// Don't do that while another goroutine waits for a read on the old
+	// fields (see ShowScreenOpts).
+	Bypass bool
+}
+
+// inputDef reports whether a field is sent as an input field definition
+// (an SF order with a field format word): a Write or Bypass field that
+// isn't PositionOnly or AttributeOnly.
+func inputDef(f *Field) bool {
+	return (f.Write || f.Bypass) && !f.PositionOnly && !f.AttributeOnly
 }
 
 // DBCSType is the ideographic entry type of an input field on a DBCS
@@ -242,17 +283,55 @@ type ScreenOpts struct {
 	// makes live updates (a clock, a status line) work while a
 	// ShowScreenOpts call is blocked elsewhere.
 	//
-	// Write fields in a NoClear screen are sent as field definitions. The
-	// terminal requires those to either redefine an existing field at the
-	// same position or come after every existing field. Defining fields
-	// locks the keyboard, so the update then also unlocks it, and the
-	// cursor may move to the first input field.
+	// Write and Bypass fields in a NoClear screen are sent as field
+	// definitions. The terminal requires those to either redefine an
+	// existing field at the same position or come after every existing
+	// field. Defining fields locks the keyboard, so the update then also
+	// unlocks it, and the cursor may move to the first input field.
 	NoClear bool
 
 	// CursorRow and CursorCol place the cursor (0-based) when NoClear is
-	// false. Out of range values become 0.
+	// false, or with MoveCursor. Out of range values become 0.
 	CursorRow int
 	CursorCol int
+
+	// MoveCursor makes a NoClear screen place the cursor at CursorRow and
+	// CursorCol too; without it a NoClear screen leaves the cursor alone.
+	// It is meant for NoClear, NoResponse updates sent while another
+	// goroutine waits for a read: the cursor moves, and the keyboard is
+	// unlocked afterwards, whatever the operator has typed stays with its
+	// MDT set, and the pending Read MDT Fields answers the next AID key
+	// with that input as usual.
+	//
+	// The update is a Write To Display with CC1 0x20 (lock the keyboard
+	// and reset a pending AID, nothing else: no MDT is reset and no field
+	// nulled), an Insert Cursor order after the fields and CC2 0x08
+	// (unlock). Per GA21-9247 (Insert Cursor order, p.143; Write to
+	// Display results; display control characters, p.90) an IC in a WTD
+	// only records the position, which the cursor goes to when the
+	// command unlocks the keyboard, and a CC2 unlock is ignored while the
+	// keyboard is already unlocked. The CC1 lock makes that unlock real,
+	// so the cursor moves. Neither control character touches the queued
+	// read: only Clear Unit, another read or the answer to it end that.
+	// The position also becomes the home position for the Home key, as
+	// the IC of a full screen does.
+	//
+	// tn5250 and the clients built on its lib5250 (web5250) move the
+	// cursor on every CC2 unlock, with or without the lock, so they do the
+	// same. Caveats: a real display may refuse a keystroke made in the
+	// instant the record is processed, while the keyboard is locked
+	// (emulators process the record in one go). If the operator pressed
+	// an AID key just before the update arrived, the update unlocks the
+	// keyboard although that read has already been answered, until the
+	// waiting goroutine sends its next screen. An emulator that ignored
+	// the CC1 lock but followed the manual's CC2 rule would leave the
+	// cursor where it is; nothing else would change.
+	//
+	// When the NoClear screen defines input fields, which lock the
+	// keyboard anyway, MoveCursor puts the cursor at CursorRow/CursorCol
+	// instead of the default position. It has no effect without NoClear:
+	// a full screen always places the cursor.
+	MoveCursor bool
 
 	// NoDataKeys lists function keys (AIDPF1-AIDPF24) that return only the
 	// cursor position and the AID, without field data. They go into the
@@ -269,9 +348,33 @@ type ScreenOpts struct {
 	// mask of the screen it updates.
 	NoDataKeys []AID
 
+	// SendLock, if non-nil, is a lock the caller holds when it calls
+	// ShowScreenOpts, typically a sync.Mutex that orders this screen with
+	// the NoClear updates other goroutines send. ShowScreenOpts never
+	// calls Lock; it calls Unlock exactly once, on every path:
+	//
+	//   - when the screen has been sent: right after the record is
+	//     written and the library has noted the read it starts, before
+	//     PostSendCallback and before waiting for the response (or
+	//     returning, with NoResponse);
+	//   - when the write fails: before returning the write error;
+	//   - when the screen can't be built (a field definition error or a
+	//     bad NoDataKeys entry): before returning that error, with nothing
+	//     sent;
+	//   - when a panic unwinds through ShowScreenOpts.
+	//
+	// So the lock is held for the send but never while waiting for the
+	// operator, and the caller must not unlock it itself. It is the typed
+	// replacement for unlocking from PostSendCallback; when both are set,
+	// the lock is released first. HandleScreenOpts locks it again before
+	// each redraw (see there). WaitResponse and ReadImmediate don't use
+	// it.
+	SendLock sync.Locker
+
 	// PostSendCallback, if non-nil, is called with CallbackData after the
 	// screen has been sent and before waiting for the response. If it
-	// returns an error, ShowScreenOpts returns that error.
+	// returns an error, ShowScreenOpts returns that error. SendLock is the
+	// simpler way to release a lock at this point.
 	PostSendCallback func(any) error
 
 	// CallbackData is passed to PostSendCallback.
@@ -295,6 +398,11 @@ type inputField struct {
 	signed     bool
 	numeric    bool // a negative zone may come back on the last digit
 	keepSpaces bool
+	// bypass fields are protected: their data is skipped, never returned
+	// in Response.Values. They stay in the layout because Read Input
+	// Fields and Read Immediate send every input field without addresses,
+	// so the positions of the fields after them depend on them.
+	bypass bool
 }
 
 // layout is what the response parser needs to know about a screen.
@@ -314,9 +422,7 @@ type placed struct {
 	next    int // address of the next item with a higher address, or cells
 }
 
-func (p placed) isInput() bool {
-	return p.f.Write && !p.f.PositionOnly && !p.f.AttributeOnly
-}
+func (p placed) isInput() bool { return inputDef(p.f) }
 
 // screenDims returns the screen size selected by opts.
 func screenDims(dev DevInfo) (rows, cols int) {
@@ -490,8 +596,13 @@ func placeFields(screen Screen, values map[string]string, rows,
 	return items, nil
 }
 
-// checkFFWOptions rejects combinations the field format word can't encode.
+// checkFFWOptions rejects combinations the field format word can't encode,
+// and mandatory options on a bypass field, which nobody could satisfy.
 func checkFFWOptions(f *Field) error {
+	if f.Bypass && (f.Mandatory || f.MandatoryFill) {
+		return fmt.Errorf("go5250: %s: a Bypass field can't be Mandatory "+
+			"or MandatoryFill", fieldDesc(f))
+	}
 	n := 0
 	for _, b := range []bool{f.RightAdjust, f.ZeroFill, f.MandatoryFill} {
 		if b {
@@ -506,11 +617,16 @@ func checkFFWOptions(f *Field) error {
 }
 
 // fieldFFW computes the two field format word bytes for an input field.
-// MDT is always set, so every input field comes back with the next Read
-// MDT Fields whether the operator changed it or not (go3270 does the same
-// with its MDT bit).
+// MDT is always set on Write fields, so every one of them comes back with
+// the next Read MDT Fields whether the operator changed it or not (go3270
+// does the same with its MDT bit). A Bypass field gets the bypass bit
+// instead and no MDT: it can't be modified, and without the MDT Read MDT
+// Fields leaves it out.
 func fieldFFW(f *Field) (byte, byte) {
 	b1 := FFW1Base | FFW1MDT
+	if f.Bypass {
+		b1 = FFW1Base | FFW1Bypass
+	}
 	if f.Dup {
 		b1 |= FFW1Dup
 	}
@@ -572,7 +688,7 @@ func buildFields(b *Builder, items []placed, rows, cols int,
 			text, _ := encodeCells(cp, it.content, it.room)
 			b.Data(text)
 
-		case f.Write:
+		case f.Write || f.Bypass:
 			ffw1, ffw2 := fieldFFW(f)
 			attr := fieldAttribute(f.Color, f.Highlighting, f.Intense,
 				f.Hidden)
@@ -592,6 +708,7 @@ func buildFields(b *Builder, items []placed, rows, cols int,
 				signed:     f.Signed,
 				numeric:    f.Signed || f.NumericOnly,
 				keepSpaces: f.KeepSpaces,
+				bypass:     f.Bypass,
 			})
 
 		default:
@@ -633,6 +750,17 @@ func buildFields(b *Builder, items []placed, rows, cols int,
 // keyboard again after the SFs locked it; an output-only update leaves CC2
 // alone, because an unlocking WTD sends the cursor home on some clients.
 //
+// MoveCursor turns that cursor jump into the point of the update:
+//
+//	ESC 11 20 08                         WTD, CC1 lock keyboard, CC2 unlock
+//	fields...                            as above
+//	13 <row> <col>                       IC: cursor goes here on unlock
+//
+// CC1 0x20 locks the keyboard without resetting MDTs or nulling fields, so
+// the CC2 unlock takes effect even on a display that ignores an unlock
+// while the keyboard is unlocked, and moves the cursor to the IC position.
+// The pending read is not affected; see ScreenOpts.MoveCursor.
+//
 // Whenever a response is wanted a Read MDT Fields with CC2 unlock is added.
 // Without a read the terminal doesn't send AID keys at all, and the unlock
 // matters too: the previous AID locked the keyboard, and per the manual
@@ -666,24 +794,26 @@ func buildScreen(screen Screen, values map[string]string,
 		b.WriteToDisplay(CC1None, CC2Unlock)
 		b.SOH(rows-1, mask)
 		lay = buildFields(&b, items, rows, cols, cp)
-		crow, ccol := opts.CursorRow, opts.CursorCol
-		if crow < 0 || crow >= rows {
-			crow = 0
-		}
-		if ccol < 0 || ccol >= cols {
-			ccol = 0
-		}
-		b.IC(crow, ccol)
+		b.IC(cursorPos(opts, rows, cols))
 	} else {
-		var cc2 byte
+		cc1, cc2 := CC1None, CC2None
 		for _, it := range items {
 			if it.isInput() {
 				cc2 = CC2Unlock
 				break
 			}
 		}
-		b.WriteToDisplay(CC1None, cc2)
+		if opts.MoveCursor {
+			// Lock, then unlock after the orders: the unlock is what moves
+			// the cursor to the IC below, and per GA21-9247 it only does
+			// so when the keyboard was locked. CC1 0x20 resets no MDT.
+			cc1, cc2 = CC1LockKeyboard, CC2Unlock
+		}
+		b.WriteToDisplay(cc1, cc2)
 		lay = buildFields(&b, items, rows, cols, cp)
+		if opts.MoveCursor {
+			b.IC(cursorPos(opts, rows, cols))
+		}
 	}
 
 	opcode := OpOutputOnly
@@ -692,6 +822,19 @@ func buildScreen(screen Screen, values map[string]string,
 		opcode = OpPutGet
 	}
 	return b.Bytes(), opcode, lay, nil
+}
+
+// cursorPos returns the cursor position of opts, out of range values
+// replaced by 0.
+func cursorPos(opts ScreenOpts, rows, cols int) (int, int) {
+	crow, ccol := opts.CursorRow, opts.CursorCol
+	if crow < 0 || crow >= rows {
+		crow = 0
+	}
+	if ccol < 0 || ccol >= cols {
+		ccol = 0
+	}
+	return crow, ccol
 }
 
 // ShowScreenOpts sends a screen to the terminal and, unless
@@ -712,12 +855,21 @@ func buildScreen(screen Screen, values map[string]string,
 // one piece. Don't change the input fields from the other goroutine while
 // a read is pending, or the response won't match the fields any more. A
 // negative response provoked by such a background update is returned from
-// the waiting call; see NegativeResponseError.
+// the waiting call; see NegativeResponseError. To keep an update from
+// overtaking a full screen built from older data, hold one lock while
+// building and sending either, and pass it as ScreenOpts.SendLock to the
+// call that waits: it is released as soon as that screen is sent.
 //
 // The library keeps a little state per connection. Unless the program uses
 // RunTransactions, call Forget(conn) when the connection is finished.
 func ShowScreenOpts(screen Screen, values map[string]string, conn net.Conn,
 	opts ScreenOpts) (Response, error) {
+
+	// SendLock must be released exactly once whichever way this returns.
+	// The deferred call covers the early returns (and a panic); after the
+	// explicit call that follows a successful send it does nothing.
+	release := unlockOnce(opts.SendLock)
+	defer release()
 
 	cp := cpOrDefault(opts.Codepage)
 	data, opcode, lay, err := buildScreen(screen, values, opts, cp)
@@ -734,6 +886,9 @@ func ShowScreenOpts(screen Screen, values map[string]string, conn net.Conn,
 	} else if !opts.NoClear {
 		setReadPending(conn, false)
 	}
+	// Only now, with the read state up to date: a goroutine waiting for
+	// the lock may send a screen of its own, which updates it as well.
+	release()
 
 	if opts.PostSendCallback != nil {
 		if err := opts.PostSendCallback(opts.CallbackData); err != nil {
@@ -744,6 +899,19 @@ func ShowScreenOpts(screen Screen, values map[string]string, conn net.Conn,
 		return Response{}, nil
 	}
 	return readResponse(conn, lay, cp)
+}
+
+// unlockOnce returns a function that calls l.Unlock the first time it is
+// called and does nothing after that, or nothing at all if l is nil. It is
+// only meant for use by one goroutine.
+func unlockOnce(l sync.Locker) func() {
+	return func() {
+		if l != nil {
+			u := l
+			l = nil
+			u.Unlock()
+		}
+	}
 }
 
 // WaitResponse waits for the answer to a screen that was already sent,

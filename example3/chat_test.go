@@ -294,3 +294,25 @@ func TestStalledPeer(t *testing.T) {
 	screentest.WaitText(t, b.term, "B: still here")
 	b.quit(t)
 }
+
+// TestShowReleasesPaintMu: show hands paintMu to ShowScreenOpts as its
+// SendLock, which must release it on a failed send too, or every later
+// repaint would hang.
+func TestShowReleasesPaintMu(t *testing.T) {
+	server, client := net.Pipe()
+	client.Close()
+	defer server.Close()
+	r := newRoom()
+	m, err := r.join("ALICE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &chatter{conn: server, room: r, me: m}
+	if _, err := c.show(""); err == nil {
+		t.Fatal("show on a closed connection succeeded")
+	}
+	if !c.paintMu.TryLock() {
+		t.Fatal("paintMu still held after a failed show")
+	}
+	c.paintMu.Unlock()
+}

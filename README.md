@@ -131,6 +131,34 @@ update the screen while another one is blocked in `ShowScreenOpts`. Don't
 redefine input fields from the background goroutine while that read is
 pending; the waiting goroutine decodes the answer with the layout it sent.
 
+Add `MoveCursor: true` (with `CursorRow`/`CursorCol`) to such an update
+to move the cursor as well. The update then locks the keyboard with CC1
+(which resets no MDTs), puts an Insert Cursor order after the fields and
+unlocks with CC2, which is what moves the cursor. Typed input keeps its
+MDT and the pending read stays, so the next Enter returns the half-typed
+fields as usual. The lock is needed because the 5250 manual ignores an
+unlock while the keyboard is already unlocked. tn5250 and web5250 move
+the cursor on any unlock. On real hardware a keystroke made in the
+instant the update is processed can be refused, because the keyboard is
+locked for that moment.
+
+To keep a background update from overtaking a full screen built from
+older data, both writers use one lock. The waiting goroutine passes it as
+`ScreenOpts.SendLock`:
+
+```go
+mu.Lock()
+data := snapshot() // what the screen shows
+resp, err := go5250.ShowScreenOpts(build(data), nil, conn,
+	go5250.ScreenOpts{SendLock: &mu}) // unlocked as soon as it is sent
+```
+
+`ShowScreenOpts` calls `Unlock` exactly once: right after the screen is
+written, before it waits for the key, or before it returns an error if
+the screen couldn't be built or sent. `HandleScreenOpts` takes the lock
+again for each redraw. `PostSendCallback` still works too, but
+`SendLock` saves you the `sync.Once` and the error-path bookkeeping.
+
 Field options
 -------------
 
@@ -138,14 +166,23 @@ Besides the go3270 field options (`Write`, `Intense`, `Hidden`, `Color`,
 `Highlighting`, `NumericOnly`, `KeepSpaces`, `AttributeOnly`,
 `PositionOnly`), a field can use the 5250 field format word directly:
 `Length`, `Mandatory`, `MandatoryFill`, `RightAdjust`, `ZeroFill`,
-`Uppercase`, `FieldExit`, `AutoEnter`, `Dup`, `Signed`, `DigitsOnly` and
-`DBCS`.
+`Uppercase`, `FieldExit`, `AutoEnter`, `Dup`, `Signed`, `DigitsOnly`,
+`DBCS` and `Bypass`.
 The terminal enforces these itself, before the operator can send the
 screen. Keys listed in `ScreenOpts.NoDataKeys` (F1 to F24) come back
 with the cursor position only, without any field data, which is handy for
 keys like F3 or F12 that leave the screen anyway. This only controls what
 is sent: a display that checks mandatory fields still checks them for
 these keys.
+
+`Bypass` makes a protected input field: an input field definition with
+the bypass bit set and no MDT. It looks like any input field (an
+`Underscore` bypass field shows its line, `Hidden` hides its text), but
+the operator can't type into it (the terminal shows error 0005) and
+Field Advance skips it. It never comes back in `Response.Values`.
+`Write` is implied. Because it is an input field definition, a later
+`NoClear` screen can turn it into a normal `Write` field at the same
+position, or the other way round.
 
 A 5250 has one attribute byte per field and only 32 of them, so colour and
 highlighting can't be combined freely.
