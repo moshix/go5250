@@ -1,0 +1,8 @@
+.claude/
+CLAUDE.md
+*.crdownload
+/bin/
+*.test
+*.out
+/cmd/featuretest/
+/docs/

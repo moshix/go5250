@@ -1,0 +1,55 @@
+package go5250
+
+import "testing"
+
+func TestFieldAttributeTable(t *testing.T) {
+	colors := []Color{DefaultColor, Green, White, Red, Turquoise, Yellow,
+		Pink, Blue}
+	highlights := []Highlight{DefaultHighlight, ReverseVideo, Underscore,
+		Blink, ColumnSeparator}
+
+	// want[colour][intense][highlight], highlight order as above.
+	want := map[Color][2][5]byte{
+		DefaultColor: {{0x20, 0x21, 0x24, 0x2a, 0x30},
+			{0x22, 0x23, 0x26, 0x2a, 0x32}},
+		Green: {{0x20, 0x21, 0x24, 0x21, 0x20},
+			{0x22, 0x23, 0x26, 0x23, 0x22}},
+		White: {{0x22, 0x23, 0x26, 0x23, 0x22},
+			{0x22, 0x23, 0x26, 0x23, 0x22}},
+		Red: {{0x28, 0x29, 0x2c, 0x2a, 0x28},
+			{0x28, 0x29, 0x2c, 0x2a, 0x28}},
+		Turquoise: {{0x30, 0x31, 0x34, 0x31, 0x30},
+			{0x30, 0x31, 0x34, 0x31, 0x30}},
+		Yellow: {{0x32, 0x33, 0x36, 0x33, 0x32},
+			{0x32, 0x33, 0x36, 0x33, 0x32}},
+		Pink: {{0x38, 0x39, 0x3c, 0x39, 0x38},
+			{0x38, 0x39, 0x3c, 0x39, 0x38}},
+		Blue: {{0x3a, 0x3b, 0x3e, 0x3b, 0x3a},
+			{0x3a, 0x3b, 0x3e, 0x3b, 0x3a}},
+	}
+	hidden := map[Color]byte{DefaultColor: 0x27, Green: 0x27, White: 0x27,
+		Red: 0x2f, Turquoise: 0x37, Yellow: 0x37, Pink: 0x3f, Blue: 0x3f}
+
+	for _, c := range colors {
+		for in := 0; in < 2; in++ {
+			for hi, h := range highlights {
+				got := fieldAttribute(c, h, in == 1, false)
+				if got != want[c][in][hi] {
+					t.Errorf("color %x intense %d highlight %x: got %02x "+
+						"want %02x", c, in, h, got, want[c][in][hi])
+				}
+				if got < 0x20 || got > 0x3f {
+					t.Errorf("attribute %02x out of range", got)
+				}
+				if hd := fieldAttribute(c, h, in == 1, true); hd != hidden[c] {
+					t.Errorf("hidden color %x: got %02x want %02x", c, hd,
+						hidden[c])
+				}
+			}
+		}
+	}
+	// Unknown values behave like the defaults.
+	if a := fieldAttribute(Color(0x99), Highlight(0x77), false, false); a != 0x20 {
+		t.Errorf("unknown: %02x", a)
+	}
+}
